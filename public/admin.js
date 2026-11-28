@@ -2599,6 +2599,7 @@ const SELLER_MAP = [
 ];
 
 async function loadSellerPanel() {
+  bindSellerLicenseEvents();
   try {
     const r = await api('/api/site/seller', { headers: authHeaders() });
     const d = (r && (r.seller || r)) || {};
@@ -2625,4 +2626,138 @@ async function saveSellerPanel() {
   } finally {
     if (btn) btn.disabled = false;
   }
+}
+
+/* ---- 执照识别（方案B）：上传营业执照 → 后端抽取 → 回填 5 项草稿 → 人工核对后点保存 ----
+ * 只回填不落库：识别结果一律标黄提示「草稿」，真正保存仍走上面的 saveSellerPanel。 */
+const LICENSE_FILL_MAP = [
+  ['entity_name', 's-entity'],
+  ['credit_code', 's-credit'],
+  ['license_no', 's-license'],
+  ['license_scope', 's-scope'],
+  ['address', 's-address'],
+];
+
+function licenseHint(text, isError) {
+  const el = $('seller-license-hint');
+  if (!el) return;
+  if (!text) {
+    el.hidden = true;
+    el.textContent = '';
+    return;
+  }
+  el.hidden = false;
+  el.textContent = text;
+  el.style.color = isError ? '#c0392b' : '';
+}
+
+// 识别草稿标黄；一旦人工改动该字段，就恢复常规样式（不再算 AI 草稿）
+function markLicenseField(el) {
+  if (!el) return;
+  el.style.borderColor = '#e67e22';
+  el.style.background = '#fff8e6';
+  el.addEventListener('input', function clearDraft() {
+    el.style.borderColor = '';
+    el.style.background = '';
+    el.removeEventListener('input', clearDraft);
+  });
+}
+
+// 长边压到 1800、JPEG 0.85：执照字仍清晰，体积压到几百 KB，手机端上传不卡
+function compressLicenseImage(file, maxEdge, quality) {
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onerror = () => resolve(null);
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => resolve(String(reader.result || ''));
+      img.onload = () => {
+        const scale = Math.min(1, maxEdge / Math.max(img.width || 1, img.height || 1));
+        const w = Math.max(1, Math.round((img.width || 1) * scale));
+        const h = Math.max(1, Math.round((img.height || 1) * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return resolve(String(reader.result || ''));
+        ctx.drawImage(img, 0, 0, w, h);
+        try {
+          resolve(canvas.toDataURL('image/jpeg', quality));
+        } catch (e) {
+          resolve(String(reader.result || ''));
+        }
+      };
+      img.src = String(reader.result || '');
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+async function handleLicenseFile(file) {
+  const btn = $('seller-license-btn');
+  const allowed = ['image/jpeg', 'image/png', 'image/webp'];
+  if (allowed.indexOf(file.type) < 0) {
+    licenseHint('只支持 jpg / png / webp 图片', true);
+    return;
+  }
+  if (file.size > 12 * 1024 * 1024) {
+    licenseHint('图片超过 12MB，请重新拍照或先压缩', true);
+    return;
+  }
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = '识别中…';
+  }
+  licenseHint('正在识别执照，请稍候（约 5-15 秒）…');
+  try {
+    const base64 = await compressLicenseImage(file, 1800, 0.85);
+    if (!base64) throw new Error('图片读取失败，请换一张或手工填写');
+    const r = await api('/api/admin/seller/license-extract', {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({ base64 }),
+    });
+    const fields = (r && r.fields) || {};
+    let filled = 0;
+    LICENSE_FILL_MAP.forEach(([key, id]) => {
+      const v = fields[key];
+      const el = $(id);
+      if (!el || !v) return;
+      el.value = String(v);
+      markLicenseField(el);
+      filled += 1;
+    });
+    const warnings = (r && r.warnings) || [];
+    if (!filled) {
+      licenseHint('未识别到有效字段，请手工填写：' + (warnings.join('；') || '可换一张更清晰的照片再试'), true);
+      return;
+    }
+    const parts = [`已回填 ${filled} 项（黄色底为识别草稿，请逐项核对后点「保存」）`];
+    if (warnings.length) parts.push('待确认：' + warnings.join('；'));
+    if ((r.matched || []).length) parts.push(`其中 ${r.matched.length} 项与已保存值一致`);
+    licenseHint(parts.join('｜'));
+    toast('执照识别完成，请核对后保存');
+  } catch (e) {
+    licenseHint('识别失败：' + (e && e.message ? e.message : String(e)) + '（可手工填写后保存）', true);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = '上传执照自动识别';
+    }
+  }
+}
+
+function bindSellerLicenseEvents() {
+  const btn = $('seller-license-btn');
+  const input = $('s-license-file');
+  if (!btn || !input || btn.dataset.licenseBound === '1') return;
+  btn.dataset.licenseBound = '1';
+  btn.addEventListener('click', () => {
+    input.value = '';
+    input.click();
+  });
+  input.addEventListener('change', () => {
+    const f = input.files && input.files[0];
+    if (f) handleLicenseFile(f);
+  });
 }
