@@ -772,6 +772,65 @@ async function saveSeller(env, raw) {
   return s;
 }
 
+/* 执照识别（方案B）：admin 上传营业执照照片 → 视觉模型抽取字段 → 前端回填草稿 → 人工核对后保存。
+ * 边界：本链路只读不写。图片只在请求内存里解码后交给 Workers AI，不进 R2、不进 D1；
+ * 抽取结果只作为「待核对草稿」返回给前端，真正落库仍走 PUT /api/site/seller 的人工保存。
+ * 字段严格限制在 LICENSE_OCR_FIELDS 白名单内，模型多给的键一律丢弃，避免被提示词注入带进脏字段。 */
+const LICENSE_OCR_MODEL = '@cf/meta/llama-4-scout-17b-16e-instruct';
+const LICENSE_MAX_BYTES = 6 * 1024 * 1024;
+const LICENSE_OCR_FIELDS = ['entity_name', 'credit_code', 'license_no', 'license_scope', 'address'];
+const LICENSE_OCR_SYSTEM = [
+  '你是中国营业执照信息抽取器。输入是一张营业执照（或个体工商户登记证）的图片。',
+  '只输出一个 JSON 对象：不要 Markdown 代码块、不要解释、不要任何多余字段。',
+  '键固定为 entity_name（名称，按原文）、credit_code（统一社会信用代码/注册号，字母大写）、',
+  'license_no（许可证号；与统一社会信用代码相同则给空串）、license_scope（经营范围原文）、',
+  'address（住所/经营场所）。',
+  '看不清、被遮挡或不存在的字段一律给空字符串，严禁推测、补全或编造。',
+].join('');
+
+// 只认文件头：扩展名与 Content-Type 都由客户端说了算，不足为凭
+function sniffImageMime(bytes) {
+  if (!bytes || bytes.length < 12) return '';
+  const b = bytes;
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
+  if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return 'image/png';
+  if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46
+    && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) return 'image/webp';
+  return '';
+}
+
+/* 模型输出 → 白名单字段。剥 Markdown 围栏、取第一个完整 JSON 对象；
+ * 统一社会信用代码做形状校验：18 位（企业）或 15 位（旧注册号）。
+ * 位数不对不改写、不猜，只保留原文并进 warnings，交给人工判断。 */
+function parseLicenseFields(text) {
+  const s = String(text || '').trim();
+  if (!s) return null;
+  const start = s.indexOf('{');
+  const end = s.lastIndexOf('}');
+  if (start < 0 || end <= start) return null;
+  let obj;
+  try {
+    obj = JSON.parse(s.slice(start, end + 1));
+  } catch {
+    return null;
+  }
+  if (!obj || typeof obj !== 'object') return null;
+  const fields = {};
+  for (const f of LICENSE_OCR_FIELDS) {
+    const max = SELLER_FIELDS[f] || 200;
+    fields[f] = String(obj[f] == null ? '' : obj[f]).replace(/\s+/g, ' ').trim().slice(0, max);
+  }
+  fields.credit_code = fields.credit_code.toUpperCase();
+  const warnings = [];
+  if (fields.credit_code && !/^([0-9A-Z]{18}|[0-9A-Z]{15})$/.test(fields.credit_code)) {
+    warnings.push(`信用代码/注册号为 ${fields.credit_code.length} 位，长度异常，请对照执照原文核对`);
+  }
+  if (!fields.entity_name) warnings.push('未识别到主体名称，请手工填写');
+  if (!fields.license_scope) warnings.push('未识别到经营范围，请手工填写');
+  if (fields.license_no && fields.license_no === fields.credit_code) fields.license_no = '';
+  return { fields, warnings };
+}
+
 // 价格策略：前台展示价 = 出厂价 × (1 + margin%)
 const DEFAULT_PRICE = { enabled: true, margin: 10 };
 
@@ -2131,6 +2190,107 @@ async function handleApiImpl(request, env, url) {
       return json({ ok: true, seller });
     }
     return notFound();
+  }
+
+  /* 执照识别：POST /api/admin/seller/license-extract
+   * body: { base64: 'data:image/jpeg;base64,...' }
+   * 返回: { ok, fields, warnings, matched, filled_count, model, needs_review } —— 只回填，不落库。
+   * AI 未绑定 / 调用失败 / 解析失败都返回明确错误码，前端降级为手工填写，不阻断后台其它功能。 */
+  if (path === '/api/admin/seller/license-extract' && method === 'POST') {
+    const user = await authUser(request, env);
+    if (!user) return unauthorized();
+    if (!await can(env, user, 'seller')) return forbidden();
+    if (!env.AI || typeof env.AI.run !== 'function') {
+      return json({
+        error: 'ai_not_configured',
+        message: '未绑定 Workers AI：请在 wrangler.toml 增加 [ai] binding = "AI" 后重新部署，或继续手工填写',
+      }, 503);
+    }
+    const body = await readJson(request);
+    const rawB64 = String((body && body.base64) || '').replace(/^data:[^,]*,/, '').replace(/\s+/g, '');
+    if (!rawB64) return json({ error: 'bad_request', message: 'base64 必填' }, 400);
+    // 先按 base64 长度做廉价预检，避免把超大载荷整个 atob 进内存
+    if (rawB64.length > LICENSE_MAX_BYTES * 1.4) {
+      return json({ error: 'bad_request', message: `执照图片不能超过 ${LICENSE_MAX_BYTES / 1024 / 1024}MB` }, 400);
+    }
+    let bin;
+    try {
+      bin = Uint8Array.from(atob(rawB64), (c) => c.charCodeAt(0));
+    } catch {
+      return json({ error: 'bad_request', message: 'base64 无效' }, 400);
+    }
+    if (!bin.length || bin.length > LICENSE_MAX_BYTES) {
+      return json({ error: 'bad_request', message: `执照图片不能超过 ${LICENSE_MAX_BYTES / 1024 / 1024}MB` }, 400);
+    }
+    const mime = sniffImageMime(bin);
+    if (!mime) return json({ error: 'bad_request', message: '仅支持 jpg/png/webp 图片' }, 400);
+    // 每次识别都要打一次视觉模型，按账号限流防手抖连点烧额度
+    const gate = await rateLimitGuard(env, 'seller-ocr', String(user.id || clientIp(request)), 6, 60);
+    if (!gate.ok) {
+      return json({ error: 'rate_limited', message: `识别过于频繁，请 ${gate.retryAfter} 秒后再试` }, 429);
+    }
+    const model = env.AI_VISION_MODEL || LICENSE_OCR_MODEL;
+    const dataUrl = `data:${mime};base64,${rawB64}`;
+    let out;
+    try {
+      // Workers AI 对视觉输入有两种写法：OpenAI 风格 image_url 与原生 image 字节数组。
+      // 先走 image_url，失败再退回原生写法，避免模型/账号差异把整条链路打挂。
+      try {
+        out = await env.AI.run(model, {
+          messages: [
+            { role: 'system', content: LICENSE_OCR_SYSTEM },
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: '抽取这张营业执照的字段，只输出 JSON。' },
+                { type: 'image_url', image_url: { url: dataUrl } },
+              ],
+            },
+          ],
+        });
+      } catch {
+        out = await env.AI.run(model, {
+          messages: [
+            { role: 'system', content: LICENSE_OCR_SYSTEM },
+            {
+              role: 'user',
+              content: [
+                { type: 'text', text: '抽取这张营业执照的字段，只输出 JSON。' },
+                { type: 'image', image: Array.from(bin) },
+              ],
+            },
+          ],
+        });
+      }
+    } catch (e) {
+      return json({
+        error: 'ai_failed',
+        message: '识别服务调用失败，请稍后重试或手工填写：' + String((e && e.message) || e).slice(0, 120),
+      }, 502);
+    }
+    const text = typeof out === 'string'
+      ? out
+      : String((out && (out.response || out.result || out.text)) || '');
+    const parsed = parseLicenseFields(text);
+    if (!parsed) {
+      return json({
+        error: 'parse_failed',
+        message: '模型未返回可解析的字段，请换一张更清晰、四角完整的执照照片，或手工填写',
+      }, 422);
+    }
+    const current = await getSeller(env);
+    const matched = LICENSE_OCR_FIELDS.filter((f) => parsed.fields[f] && parsed.fields[f] === current[f]);
+    const filledCount = LICENSE_OCR_FIELDS.filter((f) => parsed.fields[f]).length;
+    return json({
+      ok: true,
+      fields: parsed.fields,
+      warnings: parsed.warnings,
+      matched,
+      filled_count: filledCount,
+      model,
+      needs_review: true,
+      message: filledCount ? '识别完成，请逐项核对后保存' : '未识别到有效字段，请手工填写',
+    });
   }
 
   // 批量更新：PATCH /api/products/batch

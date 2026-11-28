@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Lightning Shop · 供应链管理后台</title>
-  <link rel="stylesheet" href="/styles.css" />
+  <link rel="stylesheet" href="/styles.css?v=1c91d825" />
   <style>
     :root {
       --primary: #059669;
@@ -919,9 +919,12 @@
                   <p class="page-desc">纯居间模式下，前台只公示「谁提供撮合服务、向谁收服务费」。货款由客户直付工厂、发票由工厂直开，本页不登记任何货款收款账户。全部留空则前台不渲染该区块。</p>
                 </div>
                 <div class="head-actions">
+                  <input type="file" id="s-license-file" accept="image/jpeg,image/png,image/webp" hidden />
+                  <button type="button" class="btn" id="seller-license-btn" title="上传营业执照照片，自动识别并回填下面 5 项，识别结果需人工核对">上传执照自动识别</button>
                   <button type="button" class="btn btn-primary btn-lg" id="seller-save-btn">保存</button>
                 </div>
               </div>
+              <p class="field-hint" id="seller-license-hint" hidden></p>
               <div class="form-grid">
                 <div class="field"><label>服务方主体名称</label><input id="s-entity" maxlength="80" placeholder="如：XX 供应链服务工作室" /></div>
                 <div class="field"><label>统一社会信用代码 / 注册号</label><input id="s-credit" maxlength="40" placeholder="个体户可填注册号" /></div>
@@ -1075,6 +1078,6 @@
   <script src="/qrcode.min.js?v=20261104" defer></script>
   <!-- Chart.js 自托管：外链 CDN 在国内网络常被阻断，加载失败会让看板图表静默空白 -->
   <script src="/chart.umd.min.js?v=20261111" defer></script>
-  <script src="/admin.js?v=20261120a" defer></script>
+  <script src="/admin.js?v=b75a8d71" defer></script>
 </body>
 </html>
